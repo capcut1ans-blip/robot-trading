@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: robot-trading
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    healthCheckPath: /
+    envVars:
+      - key: MODE
+        value: demo
+      - key: PYTHON_VERSION
+        value: 3.13.1
