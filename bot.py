@@ -32,6 +32,17 @@ LOOP_SECONDS = int(os.getenv("LOOP_SECONDS", "300"))
 
 MAX_TOTAL_LOSS = float(os.getenv("MAX_TOTAL_LOSS", "0.02"))   # 2 %
 RISK_PER_TRADE = float(os.getenv("RISK_PER_TRADE", "0.005"))  # 0,5 %
+# Période d'essai : risque réduit jusqu'à cette date (ISO, UTC), choisi par l'utilisateur.
+START_RISK = float(os.getenv("START_RISK", "0.001"))          # 0,1 %
+START_RISK_UNTIL = os.getenv("START_RISK_UNTIL", "")
+
+
+def current_risk():
+    if START_RISK_UNTIL:
+        until = datetime.fromisoformat(START_RISK_UNTIL.replace("Z", "+00:00"))
+        if datetime.now(timezone.utc) < until:
+            return START_RISK
+    return RISK_PER_TRADE
 TRADING_SHARE = float(os.getenv("TRADING_SHARE", "0.45"))     # 45 % des fonds
 STOP_ATR = float(os.getenv("STOP_ATR", "2.0"))                # stop initial = 2 ATR
 TRAIL_ATR = float(os.getenv("TRAIL_ATR", "2.5"))              # stop suiveur = plus haut - 2,5 ATR
@@ -279,7 +290,7 @@ def manage(name, ex, state):
             continue
         eq = equity_usdt(ex)
         stop = price - STOP_ATR * a
-        risk_usdt = eq * RISK_PER_TRADE
+        risk_usdt = eq * current_risk()
         amount = risk_usdt / (price - stop)
         # Ne jamais dépasser le budget de trading ni l'USDT disponible.
         used = sum(p["amount"] * p["entry"] for k, p in state["positions"].items()
