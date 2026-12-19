@@ -1,0 +1,11 @@
+name: Réveil du robot
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: curl -fsS --max-time 120 https://robot-trading-6vb6.onrender.com/ || true
