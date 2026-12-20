@@ -303,8 +303,13 @@ def manage(name, ex, state):
         if amount <= 0 or amount < min_amt:
             log.info("%s %s : signal mais montant trop faible, ignoré", name, symbol)
             continue
-        order = ex.create_order(symbol, "market", "buy", amount)
+        # Prix fourni : OKX convertit alors le montant en coût USDT pour l'achat au marché.
+        order = ex.create_order(symbol, "market", "buy", amount, price)
         fill = order.get("average") or price
+        # Les frais sont prélevés en crypto sur un achat spot : on protège ce qu'on détient vraiment.
+        time.sleep(2)
+        held = ex.fetch_balance().get("free", {}).get(symbol.split("/")[0], 0) or 0
+        amount = float(ex.amount_to_precision(symbol, min(amount, held))) if held else amount
         stop_id, stop = place_stop(ex, symbol, amount, fill - STOP_ATR * a)
         state["positions"][key] = {"symbol": symbol, "amount": amount, "entry": fill,
                                    "stop": stop, "stop_id": stop_id, "high": fill}
