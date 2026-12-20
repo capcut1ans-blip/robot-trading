@@ -240,6 +240,59 @@ def recover_positions(name, ex, state):
                 break
 
 
+def value_usdt(ex, totals):
+    v = 0.0
+    for asset, qty in totals.items():
+        if not qty:
+            continue
+        if asset in ("USDT", "USDC"):
+            v += qty
+        elif f"{asset}/USDT" in ex.markets:
+            try:
+                v += qty * ex.fetch_ticker(f"{asset}/USDT")["last"]
+            except Exception:
+                pass
+    return v
+
+
+def okx_allocate(ex):
+    """Répartition voulue par l'utilisateur : 10 % Earn, 45 % réserve USDT,
+    45 % fonds de trading. On ne déplace que des USDT du compte Financement vers
+    le compte Trading, et seulement si le compte Trading est (presque) vide :
+    jamais deux fois."""
+    if os.getenv("AUTO_TRANSFER", "OUI") != "OUI":
+        return
+    try:
+        funding = {k: v for k, v in (ex.fetch_balance({"type": "funding"}).get("total") or {}).items() if v}
+        trading = {k: v for k, v in (ex.fetch_balance().get("total") or {}).items() if v}
+        earn = {}
+        try:
+            for r in ex.privateGetFinanceSavingsBalance().get("data", []):
+                earn[r["ccy"]] = earn.get(r["ccy"], 0) + float(r.get("amt") or 0)
+        except Exception as e:
+            log.info("okx : solde Earn illisible avec cette clé (%s)", type(e).__name__)
+        f_val, t_val, e_val = value_usdt(ex, funding), value_usdt(ex, trading), value_usdt(ex, earn)
+        total = f_val + t_val + e_val
+        log.info("okx : Financement %s (%.2f USDT) | Trading %s (%.2f USDT) | Earn %s (%.2f USDT) | total %.2f USDT",
+                 funding, f_val, trading, t_val, earn, e_val, total)
+        target = total * TRADING_SHARE
+        if total <= 0 or t_val >= 0.05 * target:
+            log.info("okx : pas de transfert (compte Trading déjà alimenté ou fonds nuls)")
+            return
+        usdt_free = (ex.fetch_balance({"type": "funding"}).get("free") or {}).get("USDT", 0) or 0
+        amount = round(min(target - t_val, usdt_free), 2)
+        if amount < 1:
+            log.warning("okx : pas assez d'USDT libres sur Financement (%.2f) pour alimenter le Trading "
+                        "(objectif %.2f USDT). Conversion en USDT nécessaire.", usdt_free, target)
+            return
+        ex.transfer("USDT", amount, "funding", "trading")
+        journal({"plateforme": "okx", "symbole": "USDT", "action": "TRANSFERT Financement->Trading",
+                 "quantite": amount, "note": f"objectif {target:.2f} USDT = {TRADING_SHARE:.0%} des fonds"})
+        time.sleep(2)
+    except Exception as e:
+        alert(f"okx : transfert vers le compte Trading impossible ({type(e).__name__}: {e})")
+
+
 # ---------------------------------------------------------------- boucle
 def check_kill_switch(exchanges, state):
     start = sum(state["start_equity"].get(n, 0) for n in exchanges)
@@ -344,6 +397,8 @@ def main():
         log.error("Aucune plateforme configurée : en attente des clés.")
         while True:
             time.sleep(3600)
+    if "okx" in exchanges:
+        okx_allocate(exchanges["okx"])
     for name, ex in exchanges.items():
         env_start = os.getenv(f"START_EQUITY_{name.upper()}")
         if env_start:
