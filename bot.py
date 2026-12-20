@@ -26,7 +26,7 @@ import ccxt
 # ---------------------------------------------------------------- réglages
 MODE = os.getenv("MODE", "demo").lower()
 LIVE = MODE == "live" and os.getenv("LIVE_CONFIRM", "") == "OUI"
-SYMBOLS = [s.strip() for s in os.getenv("SYMBOLS", "BTC/USDT,ETH/USDT").split(",") if s.strip()]
+SYMBOLS = [s.strip() for s in os.getenv("SYMBOLS", "BTC/USDT,ETH/USDT,SOL/USDT,XRP/USDT").split(",") if s.strip()]
 TIMEFRAME = os.getenv("TIMEFRAME", "1h")
 LOOP_SECONDS = int(os.getenv("LOOP_SECONDS", "300"))
 
@@ -43,6 +43,8 @@ def current_risk():
         if datetime.now(timezone.utc) < until:
             return START_RISK
     return RISK_PER_TRADE
+MAX_TRADE_RISK = float(os.getenv("MAX_TRADE_RISK", "0.005"))  # plafond si le minimum OKX impose plus
+EARN_SHARE = float(os.getenv("EARN_SHARE", "0.10"))            # 10 % gardés en Earn
 TRADING_SHARE = float(os.getenv("TRADING_SHARE", "0.45"))     # 45 % des fonds
 STOP_ATR = float(os.getenv("STOP_ATR", "2.0"))                # stop initial = 2 ATR
 TRAIL_ATR = float(os.getenv("TRAIL_ATR", "2.5"))              # stop suiveur = plus haut - 2,5 ATR
@@ -255,6 +257,50 @@ def value_usdt(ex, totals):
     return v
 
 
+def okx_rebalance(ex, earn, e_val, total):
+    """Petit compte presque tout en Earn : on sort de l'Earn ce qui dépasse 10 %
+    des fonds, on le ramène sur le compte Trading et on le vend en USDT."""
+    keep_ratio = min(1.0, total * EARN_SHARE / e_val) if e_val else 1.0
+    redeemed = {}
+    for ccy, amt in earn.items():
+        qty = amt * (1 - keep_ratio)
+        if qty <= 0:
+            continue
+        try:
+            ex.privatePostFinanceSavingsPurchaseRedempt(
+                {"ccy": ccy, "amt": ex.decimal_to_precision(qty, 0, 8), "side": "redempt"})
+            redeemed[ccy] = qty
+            log.info("okx : Earn -> Financement : %s %s", qty, ccy)
+        except Exception as e:
+            log.warning("okx : sortie d'Earn impossible pour %s (%s: %s)", ccy, type(e).__name__, e)
+    if redeemed:
+        time.sleep(5)
+    funding = (ex.fetch_balance({"type": "funding"}).get("free") or {})
+    for ccy, qty in funding.items():
+        if qty:
+            try:
+                ex.transfer(ccy, qty, "funding", "trading")
+            except Exception as e:
+                log.warning("okx : transfert %s impossible (%s)", ccy, e)
+    time.sleep(2)
+    bal = (ex.fetch_balance().get("free") or {})
+    for ccy, qty in bal.items():
+        sym = f"{ccy}/USDT"
+        if ccy == "USDT" or not qty or sym not in ex.markets:
+            continue
+        min_amt = ((ex.markets[sym].get("limits") or {}).get("amount") or {}).get("min") or 0
+        if qty < min_amt:
+            continue
+        try:
+            q = float(ex.amount_to_precision(sym, qty))
+            ex.create_order(sym, "market", "sell", q)
+            journal({"plateforme": "okx", "symbole": sym, "action": "CONVERSION EN USDT",
+                     "quantite": q, "note": "rééquilibrage : 10 % Earn, reste en USDT"})
+        except Exception as e:
+            log.warning("okx : vente de %s impossible (%s)", sym, e)
+    time.sleep(2)
+
+
 def okx_allocate(ex):
     """Répartition voulue par l'utilisateur : 10 % Earn, 45 % réserve USDT,
     45 % fonds de trading. On ne déplace que des USDT du compte Financement vers
@@ -275,6 +321,10 @@ def okx_allocate(ex):
         total = f_val + t_val + e_val
         log.info("okx : Financement %s (%.2f USDT) | Trading %s (%.2f USDT) | Earn %s (%.2f USDT) | total %.2f USDT",
                  funding, f_val, trading, t_val, earn, e_val, total)
+        trading_usdt = trading.get("USDT", 0)
+        if total > 0 and trading_usdt < 1 and e_val > total * EARN_SHARE * 1.5:
+            okx_rebalance(ex, earn, e_val, total)
+            return
         target = total * TRADING_SHARE
         if total <= 0 or t_val >= 0.05 * target:
             log.info("okx : pas de transfert (compte Trading déjà alimenté ou fonds nuls)")
@@ -360,10 +410,25 @@ def manage(name, ex, state):
         budget = eq * TRADING_SHARE - used
         usdt_free = ex.fetch_balance().get("free", {}).get("USDT", 0) or 0
         amount = min(amount, budget / price, usdt_free * 0.98 / price)
+        limits = ex.markets[symbol].get("limits", {}) or {}
+        min_amt = (limits.get("amount") or {}).get("min") or 0
+        min_cost = (limits.get("cost") or {}).get("min") or 0
+        floor = max(min_amt, (min_cost / price) if min_cost else 0) * 1.03  # marge frais
+        if 0 < amount < floor:
+            # Petit capital : on prend la plus petite taille acceptée par OKX,
+            # si le risque réel reste sous le plafond.
+            real_risk = floor * (price - stop) / eq if eq else 1
+            room = min(budget / price, usdt_free * 0.98 / price)
+            if real_risk <= MAX_TRADE_RISK and floor <= room:
+                log.info("%s %s : taille minimale OKX, risque réel %.2f %%", name, symbol, real_risk * 100)
+                amount, risk_usdt = floor, floor * (price - stop)
+            else:
+                log.info("%s %s : signal ignoré (minimum OKX => risque %.2f %% ou budget insuffisant)",
+                         name, symbol, real_risk * 100)
+                continue
         amount = float(ex.amount_to_precision(symbol, amount)) if amount > 0 else 0
-        min_amt = (ex.markets[symbol].get("limits", {}).get("amount", {}) or {}).get("min") or 0
-        if amount <= 0 or amount < min_amt:
-            log.info("%s %s : signal mais montant trop faible, ignoré", name, symbol)
+        if amount <= 0:
+            log.info("%s %s : signal mais montant nul, ignoré", name, symbol)
             continue
         # Prix fourni : OKX convertit alors le montant en coût USDT pour l'achat au marché.
         order = ex.create_order(symbol, "market", "buy", amount, price)
@@ -401,6 +466,9 @@ def main():
         okx_allocate(exchanges["okx"])
     for name, ex in exchanges.items():
         env_start = os.getenv(f"START_EQUITY_{name.upper()}")
+        depart = Path(__file__).with_name("depart.json")
+        if not env_start and depart.exists():
+            env_start = json.loads(depart.read_text()).get(name)
         if env_start:
             state["start_equity"][name] = float(env_start)
         elif name not in state["start_equity"]:
