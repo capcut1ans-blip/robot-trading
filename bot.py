@@ -371,7 +371,13 @@ def manage(name, ex, state):
         if symbol not in ex.markets:
             continue
         key = f"{name}:{symbol}"
-        ohlcv = ex.fetch_ohlcv(symbol, TIMEFRAME, limit=200)
+        time.sleep(1)  # ménage la limite de requêtes d'OKX
+        try:
+            ohlcv = ex.fetch_ohlcv(symbol, TIMEFRAME, limit=200)
+        except ccxt.RateLimitExceeded:
+            log.warning("%s %s : limite de requêtes OKX, symbole repris au tour suivant", name, symbol)
+            time.sleep(5)
+            continue
         price, a = ohlcv[-1][4], atr(ohlcv)
         pos = state["positions"].get(key)
 
