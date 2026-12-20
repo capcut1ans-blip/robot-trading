@@ -74,6 +74,15 @@ def make_exchanges():
         if not LIVE:
             ex.set_sandbox_mode(True)  # compte démo (argent fictif)
         ex.load_markets()
+        if name == "okx":
+            # Sécurité : refuser une clé qui a le droit de retrait.
+            cfg = ex.privateGetAccountConfig()["data"][0]
+            perm = cfg.get("perm", "")
+            log.info("okx : droits de la clé = %s", perm)
+            if "withdraw" in perm:
+                alert("La clé OKX a le droit de RETRAIT : refus de l'utiliser. "
+                      "Créez une clé Lecture + Trading seulement.")
+                continue
         exchanges[name] = ex
         log.info("%s connecté (%s)", name, "RÉEL" if LIVE else "démo")
     return exchanges
