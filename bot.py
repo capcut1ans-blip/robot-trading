@@ -142,6 +142,20 @@ def start_health_server():
     threading.Thread(target=HTTPServer(("0.0.0.0", port), H).serve_forever, daemon=True).start()
     log.info("Serveur de santé sur le port %s", port)
 
+    # Render gratuit s'endort après 15 min sans visite : le robot se rend visite
+    # lui-même toutes les 5 minutes par son adresse publique.
+    url = os.getenv("RENDER_EXTERNAL_URL")
+    if url:
+        def keep_awake():
+            import urllib.request
+            while True:
+                time.sleep(300)
+                try:
+                    urllib.request.urlopen(url, timeout=30).read()
+                except Exception as e:
+                    log.warning("Réveil : visite de %s impossible (%s)", url, e)
+        threading.Thread(target=keep_awake, daemon=True).start()
+
 
 def alert(msg):
     # Point d'extension : e-mail / Telegram plus tard. Pour l'instant : logs.
@@ -217,6 +231,27 @@ def close_position(ex, name, symbol, pos, reason):
         ex.create_order(symbol, "market", "sell", float(ex.amount_to_precision(symbol, qty)))
     journal({"plateforme": name, "symbole": symbol, "action": "VENTE", "quantite": qty,
              "prix": price, "pnl_usdt": round((price - pos["entry"]) * qty, 2), "note": reason})
+
+
+def journal_missed_stops(name, ex, hours=6):
+    """Au redémarrage : journalise les stops déclenchés par OKX pendant la pause."""
+    since = ex.milliseconds() - hours * 3600 * 1000
+    for symbol in SYMBOLS:
+        if symbol not in ex.markets:
+            continue
+        try:
+            time.sleep(1)
+            orders = ex.fetch_closed_orders(symbol, since, None, {"trigger": True})
+        except Exception as e:
+            log.warning("%s %s : historique des stops illisible (%s)", name, symbol, e)
+            continue
+        for o in orders:
+            if o.get("side") != "sell" or o.get("status") not in ("closed", "filled"):
+                continue
+            stop = o.get("triggerPrice") or o.get("stopPrice")
+            journal({"plateforme": name, "symbole": symbol, "action": "STOP TOUCHÉ (pendant la pause)",
+                     "quantite": o.get("filled") or o.get("amount"), "prix": o.get("average") or stop,
+                     "stop": stop, "note": f"ordre {o.get('id')} le {o.get('datetime')}"})
 
 
 def recover_positions(name, ex, state):
@@ -482,6 +517,7 @@ def main():
             log.warning("%s : fonds de départ = %.2f USDT. À enregistrer dans "
                         "START_EQUITY_%s pour que la limite de 2 %% survive aux redémarrages.",
                         name, state["start_equity"][name], name.upper())
+        journal_missed_stops(name, ex)
         recover_positions(name, ex, state)
     save_state(state)
 
