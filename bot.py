@@ -436,7 +436,7 @@ def period_pnl(ex, since, until=None):
         if not trades:
             continue
         price = ex.fetch_ticker(symbol)["last"]
-        cash = qty = 0.0
+        cash = qty = sold = sold_cost = 0.0
         for t in {t["id"]: t for t in trades}.values():
             fee = t.get("fee") or {}
             fee_cost, fee_ccy = float(fee.get("cost") or 0), fee.get("currency")
@@ -446,11 +446,16 @@ def period_pnl(ex, since, until=None):
             else:
                 cash += t["cost"]
                 qty -= t["amount"]
+                sold += t["amount"]
+                sold_cost += t["cost"]
             if fee_ccy == base:
                 qty -= abs(fee_cost)
             else:
                 cash -= abs(fee_cost)
-        pnl += cash + qty * price
+        # Vente de crypto détenue avant la période (ex. rééquilibrage) : neutre,
+        # valorisée à son prix de vente plutôt qu'au prix actuel.
+        ref = price if qty >= 0 or not sold else sold_cost / sold
+        pnl += cash + qty * ref
     return pnl
 
 
