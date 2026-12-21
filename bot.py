@@ -26,7 +26,7 @@ import ccxt
 # ---------------------------------------------------------------- réglages
 MODE = os.getenv("MODE", "demo").lower()
 LIVE = MODE == "live" and os.getenv("LIVE_CONFIRM", "") == "OUI"
-SYMBOLS = [s.strip() for s in os.getenv("SYMBOLS", "BTC/USDT,ETH/USDT,SOL/USDT,XRP/USDT").split(",") if s.strip()]
+SYMBOLS = [s.strip() for s in os.getenv("SYMBOLS", "BTC/USDT").split(",") if s.strip()]
 TIMEFRAME = os.getenv("TIMEFRAME", "1h")
 LOOP_SECONDS = int(os.getenv("LOOP_SECONDS", "300"))
 
@@ -46,8 +46,11 @@ def current_risk():
 MAX_TRADE_RISK = float(os.getenv("MAX_TRADE_RISK", "0.005"))  # plafond si le minimum OKX impose plus
 EARN_SHARE = float(os.getenv("EARN_SHARE", "0.10"))            # 10 % gardés en Earn
 TRADING_SHARE = float(os.getenv("TRADING_SHARE", "0.45"))     # 45 % des fonds
-STOP_ATR = float(os.getenv("STOP_ATR", "2.0"))                # stop initial = 2 ATR
-TRAIL_ATR = float(os.getenv("TRAIL_ATR", "2.5"))              # stop suiveur = plus haut - 2,5 ATR
+# Réglages choisis par test sur 18 mois d'historique OKX (backtest.py), frais inclus.
+STOP_ATR = float(os.getenv("STOP_ATR", "6.0"))                # stop initial = 6 ATR (1 h)
+TRAIL_ATR = float(os.getenv("TRAIL_ATR", "6.0"))              # stop suiveur = plus haut - 6 ATR
+ADX_MIN = float(os.getenv("ADX_MIN", "20"))                   # marché en tendance (pas en range)
+PAUSE = os.getenv("PAUSE", "") == "OUI"                       # plus de nouveaux achats (stops gérés)
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "./data"))
 STATE_FILE = DATA_DIR / "state.json"
@@ -198,11 +201,36 @@ def atr(ohlcv, n=14):
     return sum(trs[-n:]) / n
 
 
-def entry_signal(ohlcv):
-    """Suivi de tendance simple : EMA20 > EMA50 et clôture qui repasse au-dessus de l'EMA20."""
+def adx(ohlcv, n=14):
+    a = 1 / n
+    sp = sn = st = s = 0.0
+    for i in range(1, len(ohlcv)):
+        up, dn = ohlcv[i][2] - ohlcv[i - 1][2], ohlcv[i - 1][3] - ohlcv[i][3]
+        h, l, pc = ohlcv[i][2], ohlcv[i][3], ohlcv[i - 1][4]
+        sp += a * ((up if up > dn and up > 0 else 0.0) - sp)
+        sn += a * ((dn if dn > up and dn > 0 else 0.0) - sn)
+        st += a * (max(h - l, abs(h - pc), abs(l - pc)) - st)
+        dx = 0.0
+        if st and sp + sn:
+            dx = abs(sp - sn) / (sp + sn) * 100
+        s += a * (dx - s)
+    return s
+
+
+def market_analysis(ohlcv, ohlcv4):
+    """Analyse du marché avant chaque décision : tendance 1 h et 4 h, force de la
+    tendance (ADX), volatilité. Renvoie (acheter ?, explication)."""
     closes = [c[4] for c in ohlcv]
     e20, e50 = ema(closes, 20), ema(closes, 50)
-    return e20[-1] > e50[-1] and closes[-2] <= e20[-2] and closes[-1] > e20[-1]
+    c4 = [c[4] for c in ohlcv4[:-1]]  # bougies 4 h clôturées
+    e20_4, e50_4 = ema(c4, 20), ema(c4, 50)
+    tendance_4h = e20_4[-1] > e50_4[-1] and c4[-1] > e50_4[-1]
+    force = adx(ohlcv)
+    vol = atr(ohlcv) / closes[-1] * 100
+    reprise = e20[-1] > e50[-1] and closes[-2] <= e20[-2] and closes[-1] > e20[-1]
+    texte = (f"tendance 4 h {'haussière' if tendance_4h else 'non haussière'}, "
+             f"ADX {force:.0f}, volatilité {vol:.2f} %/h, signal 1 h {'oui' if reprise else 'non'}")
+    return reprise and tendance_4h and force >= ADX_MIN, texte
 
 
 # ---------------------------------------------------------------- ordres
@@ -379,26 +407,101 @@ def okx_allocate(ex):
 
 
 # ---------------------------------------------------------------- boucle
+def month_start_ms(offset=0):
+    now = datetime.now(timezone.utc)
+    y, m = now.year, now.month + offset
+    while m < 1:
+        y, m = y - 1, m + 12
+    return int(datetime(y, m, 1, tzinfo=timezone.utc).timestamp() * 1000)
+
+
+def period_pnl(ex, since, until=None):
+    """Résultat (USDT) des trades entre deux dates, lu directement chez OKX :
+    flux d'argent des achats/ventes, frais inclus, plus la valeur actuelle des
+    quantités achetées et pas encore revendues. Ne dépend d'aucun fichier local."""
+    pnl = 0.0
+    # Toutes les paires déjà tradées par le robot, même si elles ne sont plus surveillées.
+    for symbol in sorted(set(SYMBOLS) | {"BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT"}):
+        if symbol not in ex.markets:
+            continue
+        base = symbol.split("/")[0]
+        trades, cursor = [], since
+        while True:
+            batch = ex.fetch_my_trades(symbol, cursor, 100)
+            batch = [t for t in batch if until is None or t["timestamp"] < until]
+            trades += batch
+            if len(batch) < 100:
+                break
+            cursor = batch[-1]["timestamp"] + 1
+        if not trades:
+            continue
+        price = ex.fetch_ticker(symbol)["last"]
+        cash = qty = 0.0
+        for t in {t["id"]: t for t in trades}.values():
+            fee = t.get("fee") or {}
+            fee_cost, fee_ccy = float(fee.get("cost") or 0), fee.get("currency")
+            if t["side"] == "buy":
+                cash -= t["cost"]
+                qty += t["amount"]
+            else:
+                cash += t["cost"]
+                qty -= t["amount"]
+            if fee_ccy == base:
+                qty -= abs(fee_cost)
+            else:
+                cash -= abs(fee_cost)
+        pnl += cash + qty * price
+    return pnl
+
+
 def check_kill_switch(exchanges, state):
-    start = sum(state["start_equity"].get(n, 0) for n in exchanges)
+    """Limite de 2 % de perte PAR MOIS (choix de l'utilisateur) : au-delà, on
+    ferme tout et on ne rachète plus rien jusqu'au mois suivant."""
     now = sum(equity_usdt(ex) for ex in exchanges.values())
-    loss = (start - now) / start if start else 0
-    log.info("Fonds : départ %.2f USDT, actuel %.2f USDT, perte %.2f %%", start, now, loss * 100)
-    STATUS.update(fonds_usdt=round(now, 2), perte_pct=round(loss * 100, 2),
+    pnl = sum(period_pnl(ex, month_start_ms()) for ex in exchanges.values())
+    start = now - pnl
+    loss = -pnl / start if start > 0 else 0
+    month = datetime.now(timezone.utc).strftime("%Y-%m")
+    log.info("Fonds : début du mois %.2f USDT, actuel %.2f USDT, résultat du mois %+.4f USDT (%+.2f %%)",
+             start, now, pnl, -loss * 100)
+    STATUS.update(fonds_usdt=round(now, 2), perte_pct=round(loss * 100, 2), mois=month,
                   positions=len(state["positions"]),
                   derniere_boucle=datetime.now(timezone.utc).isoformat(timespec="seconds"))
     if loss >= MAX_TOTAL_LOSS:
-        alert(f"Perte cumulée {loss:.2%} >= {MAX_TOTAL_LOSS:.0%} : fermeture de tout et arrêt.")
-        for name, ex in exchanges.items():
-            for key, pos in list(state["positions"].items()):
-                if key.startswith(name + ":"):
-                    close_position(ex, name, pos["symbol"], pos, "ARRÊT 2 %")
-                    state["positions"].pop(key)
-        state["halted"] = True
-        STATUS["arret"] = True
-        save_state(state)
+        if state.get("pause_mois") != month:
+            alert(f"Perte du mois {loss:.2%} >= {MAX_TOTAL_LOSS:.0%} : tout est vendu, "
+                  f"pause jusqu'au mois prochain.")
+            for name, ex in exchanges.items():
+                for key, pos in list(state["positions"].items()):
+                    if key.startswith(name + ":"):
+                        close_position(ex, name, pos["symbol"], pos, "PAUSE 2 % DU MOIS")
+                        state["positions"].pop(key)
+        state["pause_mois"] = month
+        STATUS["arret"] = f"pause jusqu'au mois prochain ({month})"
         return True
+    STATUS["arret"] = False
     return False
+
+
+def sweep_gains(ex):
+    """Début de mois : 10 % du gain du mois écoulé partent en Earn (USDT).
+    Le reste suit la répartition : la moitié reste en réserve USDT (jamais
+    utilisée par le robot, qui ne trade que 45 % des fonds), l'autre moitié
+    grossit le budget de trading."""
+    try:
+        gain = period_pnl(ex, month_start_ms(-1), month_start_ms())
+        part = round(gain * EARN_SHARE, 2)
+        log.info("okx : résultat du mois écoulé %+.4f USDT, part Earn %.2f USDT", gain, part)
+        if part < 0.01:
+            return
+        ex.transfer("USDT", part, "trading", "funding")
+        time.sleep(2)
+        ex.privatePostFinanceSavingsPurchaseRedempt({"ccy": "USDT", "amt": str(part),
+                                                      "side": "purchase", "rate": "0.01"})
+        journal({"plateforme": "okx", "symbole": "USDT", "action": "GAINS -> EARN", "quantite": part,
+                 "note": "10 % du gain du mois écoulé"})
+    except Exception as e:
+        log.warning("okx : mise en Earn des gains impossible (%s: %s)", type(e).__name__, e)
 
 
 def manage(name, ex, state):
@@ -439,7 +542,19 @@ def manage(name, ex, state):
                          "quantite": pos["amount"], "prix": price, "stop": pos["stop"]})
             continue
 
-        if not entry_signal(ohlcv):
+        if PAUSE or state.get("pause_mois"):
+            continue
+        try:
+            time.sleep(1)
+            ohlcv4 = ex.fetch_ohlcv(symbol, "4h", limit=120)
+        except ccxt.RateLimitExceeded:
+            continue
+        go, analyse = market_analysis(ohlcv, ohlcv4)
+        if analyse != state.get(f"analyse:{key}"):
+            log.info("%s %s : analyse du marché : %s -> %s", name, symbol, analyse,
+                     "ACHAT" if go else "on attend")
+            state[f"analyse:{key}"] = analyse
+        if not go:
             continue
         eq = equity_usdt(ex)
         stop = price - STOP_ATR * a
@@ -492,9 +607,9 @@ def main():
         log.error("MODE=live sans LIVE_CONFIRM=OUI : refus de démarrer en réel.")
         sys.exit(1)
     state = load_state()
-    if state.get("halted") or os.getenv("HALTED") == "OUI":
+    if os.getenv("HALTED") == "OUI":
         STATUS["arret"] = True
-        alert("Robot à l'arrêt (limite de 2 % atteinte). Aucune action.")
+        alert("Robot arrêté manuellement (HALTED=OUI). Aucune action.")
         while True:  # reste en ligne pour afficher l'état, sans trader
             time.sleep(3600)
     exchanges = make_exchanges()
@@ -506,26 +621,22 @@ def main():
     if "okx" in exchanges:
         okx_allocate(exchanges["okx"])
     for name, ex in exchanges.items():
-        env_start = os.getenv(f"START_EQUITY_{name.upper()}")
-        depart = Path(__file__).with_name("depart.json")
-        if not env_start and depart.exists():
-            env_start = json.loads(depart.read_text()).get(name)
-        if env_start:
-            state["start_equity"][name] = float(env_start)
-        elif name not in state["start_equity"]:
-            state["start_equity"][name] = equity_usdt(ex)
-            log.warning("%s : fonds de départ = %.2f USDT. À enregistrer dans "
-                        "START_EQUITY_%s pour que la limite de 2 %% survive aux redémarrages.",
-                        name, state["start_equity"][name], name.upper())
         journal_missed_stops(name, ex)
         recover_positions(name, ex, state)
     save_state(state)
 
+    current_month = datetime.now(timezone.utc).strftime("%Y-%m")
     while True:
         try:
-            if check_kill_switch(exchanges, state):
-                while True:  # arrêt complet : plus aucun ordre
-                    time.sleep(3600)
+            month = datetime.now(timezone.utc).strftime("%Y-%m")
+            if month != current_month:  # passage au mois suivant (robot éveillé)
+                current_month = month
+                state.pop("pause_mois", None)
+                if "okx" in exchanges:
+                    sweep_gains(exchanges["okx"])
+            if state.get("pause_mois") and state["pause_mois"] != month:
+                state.pop("pause_mois", None)
+            check_kill_switch(exchanges, state)
             for name, ex in exchanges.items():
                 manage(name, ex, state)
             save_state(state)
